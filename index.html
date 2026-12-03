@@ -175,7 +175,23 @@ table.rules td input[type=text] { width: 100%; font-family: var(--mono); font-si
 td.note input { font-family: inherit !important; }
 td.arrow { color: var(--muted); text-align: center; padding-top: 10px !important; }
 td.open { padding-top: 7px !important; white-space: nowrap; }
-td.open .wrapo { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+td.open .wrapo { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; flex-wrap: wrap; }
+/* who holds the local port (another process): wraps under the link instead of widening the column */
+.occ { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-width: 0; font-size: 11.5px; line-height: 18px;
+  color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); border-radius: 999px; padding: 0 2px 0 8px; }
+.occ.info { color: var(--muted); border-color: var(--line); padding-right: 8px; }
+.occ .nm { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 110px; }
+.occ .pid, .occ .pt { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.occ .pt { color: var(--text); }
+.occ button.kill { padding: 0 7px; font-size: 11px; line-height: 16px; border-radius: 999px; color: var(--err); }
+.occ button.kill:hover:not(:disabled) { background: color-mix(in srgb, var(--err) 12%, transparent); color: var(--err); }
+button.occ { background: none; cursor: pointer; padding: 0 8px; font-weight: 600; }
+button.occ[aria-expanded=true] { border-color: var(--warn); }
+.pop .occlist { display: flex; flex-direction: column; gap: 3px; max-height: 150px; overflow: auto; flex: none; }
+.pop .occlist .sub { font-size: 11.5px; color: var(--muted); }
+.pop .occlist .occ { align-self: flex-start; }
+.pop .occlist .occ .nm { max-width: 120px; }
+.pop .grid a.lh.busy { color: var(--warn); }
 a.lh { display: inline-flex; align-items: center; gap: 4px; font: 12.5px var(--mono); color: var(--accent); text-decoration: none;
   padding: 3px 6px; border-radius: 5px; border: 1px solid transparent; }
 a.lh:hover { background: var(--accent-weak); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
@@ -547,6 +563,7 @@ table.csv td.n { color: var(--faint); text-align: right; background: var(--bg); 
         로컬 포트를 비우면 같은 번호를 쓰고, 구간끼리는 같은 개수로 1:1 매핑됩니다 (<code>8000-8010</code> → <code>18000-18010</code>).
         원격 포트 아래 <b>서버 기준</b> 주소는 기본 <code>localhost</code>(= 접속한 서버 자신)이며,
         서버 너머 다른 장비로 연결할 때만 바꿉니다. Enter: 다음 칸 / 마지막 행에서 새 규칙.
+        로컬 포트를 다른 프로세스가 쓰고 있으면 <b>열기</b> 칸에 프로세스 이름과 PID가 나오고, <b>종료</b>로 끌 수 있습니다.
       </div>
     </div>
 
@@ -657,7 +674,8 @@ const store = {
   },
 };
 window.addEventListener("pagehide", () => store.flush());
-const S = { hosts: [], profiles: {}, tunnels: {}, alias: null, tab: "ports", dirtyRunning: {}, saveTimer: null };
+const S = { hosts: [], profiles: {}, tunnels: {}, alias: null, tab: "ports", dirtyRunning: {}, saveTimer: null,
+  occ: {}, occKey: "", occNote: null };  // occ: local port -> processes listening on it
 
 async function api(method, path, body) {
   const opt = { method, headers: {} };
@@ -738,7 +756,8 @@ function selectHost(alias, opts = {}) {
   if (!changed) return;
   $("saveState").textContent = "";
   $("bulkBox").classList.remove("open");
-  renderHostInfo(); renderStatus(); renderRules(); loadLog();
+  Object.assign(S, { occ: {}, occKey: "", occNote: null });
+  renderHostInfo(); renderStatus(); renderRules(); loadLog(); loadOcc();
   FB.hostChanged();
 }
 const openSide = () => { $("side").classList.add("open"); setTimeout(() => $("hostList").querySelector(".host-item.sel, .host-item")?.focus(), 50); };
@@ -780,7 +799,7 @@ function setTab(tab, push = true) {
   $("view-ports").hidden = tab !== "ports";
   $("view-files").hidden = tab !== "files";
   if (push) history.replaceState(null, "", tab === "files" ? "#files" : "#");
-  if (tab === "files") FB.show();
+  if (tab === "files") FB.show(); else loadOcc();
 }
 document.querySelectorAll(".seg [data-tab]").forEach(b => b.onclick = () => setTab(b.dataset.tab));
 
@@ -893,28 +912,134 @@ function linkTitle() {
 }
 function renderOpen(td, r) {
   const rng = parseLocal(effLocal(r));
-  if (!rng) { td.innerHTML = ""; return; }
-  const [a, b] = rng;
-  td.innerHTML = `<span class="wrapo">${lhLink(a)}${b > a ? `<button class="more" data-more aria-expanded="false" title="구간의 모든 포트 보기 (${a}–${b})">+${b - a}</button>` : ""}</span>`;
+  let html = "";
+  if (rng) {
+    const [a, b] = rng;
+    html = `<span class="wrapo">${lhLink(a)}${b > a ? `<button class="more" data-more aria-expanded="false" title="구간의 모든 포트 보기 (${a}–${b})">+${b - a}</button>` : ""}${occCell(a, b)}</span>`;
+  }
+  if (td.dataset.html === html) return;  // polling must not rebuild (and blur) unchanged cells
+  td.dataset.html = html;
+  td.innerHTML = html;
   td.querySelectorAll("a.lh").forEach(el => el.title = linkTitle());
 }
+
+// ---- who is listening on a local port (another process blocks ssh -L) ----
+// this host's own running tunnel is expected to hold its ports, so it is not shown
+const occOf = (p) => (S.occ[p] || []).filter(e => e.tunnel !== S.alias);
+function occTitle(e) {
+  if (e.self) return `이 pfm 웹 UI가 쓰는 포트입니다 (PID ${e.pid})`;
+  if (e.tunnel) return `pfm의 다른 터널(${e.tunnel})에서 쓰는 포트입니다 (PID ${e.pid})`;
+  if (e.pid == null) return `다른 프로세스가 쓰고 있지만 PID를 확인할 수 없습니다${e.user ? ` (사용자 ${e.user})` : ""}` +
+    (S.occNote ? `\n${S.occNote}` : "\n다른 사용자나 관리자 권한으로 실행된 프로세스일 수 있습니다");
+  return `${e.name || "이름 확인 불가"} · PID ${e.pid}${e.user ? ` · ${e.user}` : ""}\n${e.addr}:${e.port}${e.cmd ? "\n" + e.cmd : ""}`;
+}
+function occChip(e, withPort) {
+  const pt = withPort ? `<span class="pt">:${e.port}</span>` : "", t = esc(occTitle(e));
+  if (e.self || e.tunnel) return `<span class="occ info" title="${t}">${pt}<span class="nm">${e.self ? "pfm" : "터널 " + esc(e.tunnel)}</span></span>`;
+  if (e.pid == null) return `<span class="occ" title="${t}">${pt}<span class="nm">사용 중</span><span class="pid">PID ?</span></span>`;
+  return `<span class="occ" title="${t}">${pt}<span class="nm">${esc(e.name || "이름 확인 불가")}</span><span class="pid">${e.pid}</span>` +
+    `<button type="button" class="ghost kill" data-kill data-port="${e.port}" data-pid="${e.pid}" title="이 프로세스 종료 (확인 후)">종료</button></span>`;
+}
+function occCell(a, b) {
+  if (a === b) {
+    const es = occOf(a);
+    if (!es.length) return "";
+    return occChip(es[0]) + (es.length > 1
+      ? `<button type="button" class="more" data-occ aria-expanded="false" title="이 포트를 쓰는 프로세스 모두 보기">+${es.length - 1}</button>` : "");
+  }
+  let n = 0;
+  for (const p in S.occ) if (+p >= a && +p <= b && occOf(p).length) n++;
+  return n ? `<button type="button" class="occ" data-occ aria-expanded="false" title="${a}–${b} 중 다른 프로세스가 쓰는 포트 ${n}개 — 눌러서 PID 보기/종료">사용 중 ${n}</button>` : "";
+}
+function fmtPorts(ps) {
+  const out = [];
+  for (const p of [...new Set(ps)].sort((x, y) => x - y)) {
+    const l = out[out.length - 1];
+    if (l && p === l[1] + 1) l[1] = p; else out.push([p, p]);
+  }
+  return out.map(([a, b]) => a === b ? `${a}` : `${a}-${b}`).join(", ");
+}
+// every local port in this host's rules (enabled or not), merged: "8080,9000-9019"
+function occSpec() {
+  const rs = (prof()?.rules || []).map(r => parseLocal(effLocal(r))).filter(Boolean).sort((x, y) => x[0] - y[0]);
+  const out = [];
+  for (const [a, b] of rs) { const l = out[out.length - 1]; if (l && a <= l[1] + 1) l[1] = Math.max(l[1], b); else out.push([a, b]); }
+  return out.map(([a, b]) => a === b ? `${a}` : `${a}-${b}`).join(",");
+}
+async function loadOcc() {
+  if (!S.alias || S.tab !== "ports" || document.hidden) return;
+  if (loadOcc.busy) { loadOcc.again = true; return; }
+  loadOcc.busy = true;
+  const alias = S.alias, spec = occSpec();
+  try {
+    const res = spec ? await api("GET", `/api/ports?ports=${spec}`) : { ports: {}, note: null };
+    if (alias === S.alias) setOcc(res.ports || {}, res.note);
+  } catch {}
+  loadOcc.busy = false;
+  if (loadOcc.again) { loadOcc.again = false; loadOcc(); }
+}
+function setOcc(map, note) {
+  const key = JSON.stringify([map, note]);
+  if (key === S.occKey) return;
+  Object.assign(S, { occ: map, occKey: key, occNote: note || null });
+  const p = prof();
+  if (p) for (const tr of $("rules").querySelectorAll("tr.rule")) {
+    const r = p.rules[+tr.dataset.i];
+    if (r) renderOpen(tr.querySelector(".open"), r);
+  }
+  Pop.refresh();
+}
+async function killPort(port, pid) {
+  const e = (S.occ[port] || []).find(x => x.pid === pid) || {};
+  const nm = e.name || "이름 확인 불가";
+  if (!confirm(`이 프로세스를 종료할까요?\n\n포트: ${port}\n프로세스: ${nm} (PID ${pid})${e.cmd ? "\n명령: " + e.cmd : ""}\n\n저장하지 않은 작업이 있으면 사라질 수 있습니다.`)) return false;
+  try {
+    const res = await api("POST", "/api/ports/kill", { port, pid });
+    toast(`${res.name || nm} (PID ${pid}) 종료됨${res.forced ? " — 강제 종료" : ""}${res.stillBusy ? " · 포트는 아직 다른 프로세스가 사용 중" : ""}`);
+    return true;
+  } catch (err) { toast(err.message); return false; }
+  finally { loadOcc(); }
+}
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-kill]"); if (!b) return;
+  b.disabled = true;
+  await killPort(+b.dataset.port, +b.dataset.pid);
+  b.disabled = false;
+});
 const Pop = {
-  el: null, btn: null,
+  el: null, btn: null, a: 0, b: 0, html: "",
   open(btn, a, b) {
     this.close();
     const el = document.createElement("div");
     el.className = "pop"; el.setAttribute("role", "dialog"); el.setAttribute("aria-label", `localhost:${a}-${b}`);
-    const ports = []; for (let p = a; p <= b; p++) ports.push(p);
-    el.innerHTML = `<div class="hd"><span>localhost:${a}–${b}</span><span>${ports.length}개 · 클릭하면 새 창</span></div>
-      <div class="grid">${ports.map(p => `<a class="lh" href="http://localhost:${p}/" target="_blank" rel="noopener noreferrer" title="${linkTitle()}">:${p}</a>`).join("")}</div>`;
+    Object.assign(this, { el, btn, a, b, html: "", i: btn.closest("tr.rule")?.dataset.i,
+      sel: btn.matches("[data-occ]") ? "[data-occ]" : "[data-more]" });
+    this.render();
     document.body.appendChild(el);
     const r = btn.getBoundingClientRect(), w = el.offsetWidth, hgt = el.offsetHeight;
     const left = Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w));
     const top = r.bottom + 6 + hgt > window.innerHeight - 8 ? Math.max(8, r.top - 6 - hgt) : r.bottom + 6;
     Object.assign(el.style, { left: left + "px", top: top + "px" });
     btn.setAttribute("aria-expanded", "true");
-    this.el = el; this.btn = btn;
-    el.querySelector("a")?.focus();
+    el.querySelector("a, button")?.focus();
+  },
+  render() {
+    const { a, b } = this, ports = [], busy = [];
+    for (let p = a; p <= b; p++) { ports.push(p); busy.push(...occOf(p)); }
+    const nBusy = new Set(busy.map(e => e.port)).size;
+    const html = `<div class="hd"><span>localhost:${a}${b > a ? "–" + b : ""}</span><span>${b > a ? `${ports.length}개 · 클릭하면 새 창` : ""}</span></div>` +
+      (busy.length ? `<div class="occlist"><div class="sub">${b > a ? `다른 프로세스가 쓰는 포트 ${nBusy}개` : "이 포트를 쓰는 프로세스"}</div>${busy.map(e => occChip(e, b > a)).join("")}</div>` : "") +
+      (b > a ? `<div class="grid">${ports.map(p => `<a class="lh${occOf(p).length ? " busy" : ""}" href="http://localhost:${p}/" target="_blank" rel="noopener noreferrer" title="${occOf(p).length ? "사용 중 — " + esc(occOf(p).map(e => e.pid ? `${e.name || "?"} (PID ${e.pid})` : "PID 확인 불가").join(", ")) : linkTitle()}">:${p}</a>`).join("")}</div>` : "");
+    if (html === this.html) return;
+    this.html = html; this.el.innerHTML = html;
+  },
+  refresh() {
+    if (!this.el) return;
+    if (this.btn && !this.btn.isConnected) {  // its cell was re-rendered: re-anchor to the new button
+      this.btn = $("rules").querySelector(`tr.rule[data-i="${this.i}"] ${this.sel}`);
+      this.btn?.setAttribute("aria-expanded", "true");
+    }
+    this.render();
   },
   close() {
     if (!this.el) return;
@@ -944,7 +1069,7 @@ async function save(alias) {
   try {
     const res = await api("PUT", `/api/profiles/${enc(alias)}`, { rules: p.rules, autoReconnect: p.autoReconnect, autoStart: p.autoStart !== false });
     p.errors = res.errors; p.portCount = res.portCount;
-    if (alias === S.alias) { $("saveState").textContent = "저장됨"; refreshErrors(); }
+    if (alias === S.alias) { $("saveState").textContent = "저장됨"; refreshErrors(); loadOcc(); }
     renderHosts();
   } catch (e) { $("saveState").textContent = "저장 실패: " + e.message; }
 }
@@ -974,7 +1099,7 @@ $("rules").addEventListener("click", (e) => {
     inp.focus(); inp.select();
     return;
   }
-  const more = e.target.closest("[data-more]");
+  const more = e.target.closest("[data-more], [data-occ]");
   if (more) {
     if (Pop.btn === more) { Pop.close(); return; }
     const rng = parseLocal(effLocal(prof().rules[+more.closest("tr.rule").dataset.i]));
@@ -1045,12 +1170,35 @@ $("toggle").onclick = async () => {
   catch (e) { toast(e.message); }
   $("toggle").disabled = false; poll();
 };
-async function startTunnel() {
+async function startTunnel(retried) {
   clearTimeout(S.saveTimer);
   await save(S.alias);
   const res = await api("POST", `/api/tunnels/${enc(S.alias)}/start`);
-  if (!res.ok) toast(res.error);
   S.dirtyRunning[S.alias] = false;
+  if (res.ok) return;
+  loadOcc();
+  const free = retried ? "no" : await offerFreePorts(res.busy);
+  if (free === "retry") return startTunnel(true);
+  if (free === "no") toast(res.error);
+}
+// Start failed on busy local ports: if every one is held by a process we know
+// (not pfm itself), offer to stop those and start again. "retry" | "handled" | "no"
+async function offerFreePorts(busy) {
+  if (!busy?.length || busy.some(e => e.pid == null || e.self || e.tunnel)) return "no";
+  const byPid = new Map();
+  for (const e of busy) {
+    if (!byPid.has(e.pid)) byPid.set(e.pid, { ...e, ports: [] });
+    byPid.get(e.pid).ports.push(e.port);
+  }
+  const owners = [...byPid.values()];
+  const lines = owners.slice(0, 8).map(o => `${fmtPorts(o.ports)} — ${o.name || "이름 확인 불가"} (PID ${o.pid})`);
+  if (owners.length > 8) lines.push(`외 ${owners.length - 8}개`);
+  if (!confirm(`로컬 포트를 다른 프로세스가 쓰고 있어 터널을 시작하지 못했습니다.\n\n${lines.join("\n")}\n\n${owners.length > 1 ? "이 프로세스들을" : "이 프로세스를"} 종료하고 다시 시작할까요?`)) return "no";
+  for (const o of owners) {
+    try { await api("POST", "/api/ports/kill", { port: o.ports[0], pid: o.pid }); }
+    catch (err) { toast(err.message); loadOcc(); return "handled"; }
+  }
+  return "retry";
 }
 $("applyBtn").onclick = async () => { try { await startTunnel(); } catch (e) { toast(e.message); } poll(); };
 $("stopAll").onclick = async () => { await api("POST", "/api/tunnels/stop-all"); poll(); };
@@ -2194,7 +2342,7 @@ async function poll() {
     S.tunnels = st.tunnels;
     S.hosts = st.hosts;
     for (const a in st.profiles) if (!S.profiles[a]) S.profiles[a] = st.profiles[a];
-    renderHosts(); renderStatus(); loadLog();
+    renderHosts(); renderStatus(); loadLog(); loadOcc();
   } catch {}
 }
 (async function init() {

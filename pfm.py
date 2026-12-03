@@ -13,7 +13,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -25,7 +24,9 @@ from urllib.parse import parse_qs, unquote
 
 import core
 import fileapi
+import portproc
 import sshkey
+from portproc import port_in_use
 from remotefs import REMOTE_CMD, AgentPool, RemoteError
 
 HERE = Path(__file__).resolve().parent
@@ -115,16 +116,7 @@ def clean_profile(body: dict) -> dict:
 # tunnels
 # --------------------------------------------------------------------------
 
-def port_in_use(port: int) -> bool:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("127.0.0.1", port))
-        return False
-    except OSError:
-        return True
-    finally:
-        s.close()
-
+# port_in_use (bind probe) lives in portproc together with the PID lookup.
 
 # Win32-OpenSSH caps a process at ~256 handles (each forward = 2 sockets, v4+v6)
 # and Windows caps command lines at 32K chars, so big port sets are split across
@@ -146,6 +138,7 @@ class Tunnel:
         self.auto_reconnect = True
         self.retries = 0
         self.started_at = 0.0
+        self.busy: list[dict] = []  # owners of busy local ports from the last failed start
         self.lock = threading.RLock()
 
     def status(self) -> dict:
@@ -159,11 +152,13 @@ class Tunnel:
     def start(self, forwards, auto_reconnect: bool) -> str | None:
         with self.lock:
             self.stop(quiet=True)
+            self.busy = []
             if not forwards:
                 return "활성화된 포트 규칙이 없습니다."
             busy = [lp for lp, _, _ in forwards if port_in_use(lp)]
             if busy:
-                msg = "로컬 포트가 이미 사용 중: " + core._fmt_ports(busy)
+                self.busy = portproc.owners_of(busy)
+                msg = "로컬 포트가 이미 사용 중: " + portproc.describe(self.busy)
                 self.state, self.message = "error", msg
                 self._log(msg)
                 return msg
@@ -581,8 +576,41 @@ class App:
         bad = [f"행 {i + 1}: {e}" for i, e in enumerate(errors) if e]
         if bad:
             return {"ok": False, "error": "규칙 오류를 먼저 고치세요 — " + "; ".join(bad)}
-        err = self.mgr.get(alias).start(forwards, p.get("autoReconnect", True))
-        return {"ok": err is None, "error": err}
+        t = self.mgr.get(alias)
+        err = t.start(forwards, p.get("autoReconnect", True))
+        return {"ok": err is None, "error": err, "busy": self.tag_owners(t.busy) if err else []}
+
+    # ---- who holds a local port ----
+    def tunnel_pids(self) -> dict[int, str]:
+        """pid -> alias, for the ssh processes of pfm's own tunnels."""
+        return {p.pid: alias for alias, t in list(self.mgr.tunnels.items()) for p in list(t.procs)}
+
+    def tag_owners(self, owners: list[dict]) -> list[dict]:
+        """Mark owners that are pfm itself or one of its tunnels; the UI shows those
+        quietly and offers no kill button."""
+        mine, me = self.tunnel_pids(), os.getpid()
+        out = []
+        for e in owners:
+            e = dict(e)
+            if e["pid"] == me:
+                e["self"] = True
+            elif e["pid"] in mine:
+                e["tunnel"] = mine[e["pid"]]
+            out.append(e)
+        return out
+
+    def ports_view(self, spec: str) -> dict:
+        want = portproc.parse_ports(spec)
+        # a tunnel that is up or reconnecting owns its ports: never bind-probe them
+        live = {lp for t in list(self.mgr.tunnels.values()) if t.desired for lp, _, _ in list(t.forwards)}
+        occ, note = portproc.occupancy(want, skip_probe=live)
+        return {"ports": {str(p): self.tag_owners(es) for p, es in sorted(occ.items())}, "note": note}
+
+    def kill_port(self, body: dict) -> dict:
+        protected = {pid: f"pfm 터널({alias})의 ssh입니다. 그 호스트에서 '중지'를 누르세요."
+                     for pid, alias in self.tunnel_pids().items()}
+        return portproc.kill(body.get("port"), body.get("pid"), force=bool(body.get("force")),
+                             protected=protected)
 
     def autostart(self):
         """Start every saved profile that has enabled rules and autoStart on."""
@@ -683,6 +711,11 @@ def make_handler(app: App):
                 return self._send(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
             if parts == ["api", "state"]:
                 return self._send(200, app.state())
+            if parts == ["api", "ports"]:
+                try:
+                    return self._send(200, app.ports_view(self._query().get("ports", "")))
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
             if len(parts) == 4 and parts[:2] == ["api", "fs"] and self._files("GET", parts[2], parts[3]):
                 return
             if parts == ["api", "sshconfig"]:
@@ -745,9 +778,18 @@ def make_handler(app: App):
                 except ValueError as e:
                     return self._send(400, {"error": str(e)})
             try:
-                self._body()
+                body = self._body()
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
+            if parts == ["api", "ports", "kill"]:
+                if not isinstance(body, dict):
+                    return self._send(400, {"error": "JSON object required", "code": "invalid"})
+                try:
+                    return self._send(200, app.kill_port(body))
+                except portproc.KillError as e:
+                    status = {"invalid": 400, "self": 403, "protected": 403, "denied": 403,
+                              "gone": 410, "stale": 409, "alive": 409, "lookup": 503}.get(e.code, 500)
+                    return self._send(status, {"error": str(e), "code": e.code})
             if len(parts) == 4 and parts[:2] == ["api", "tunnels"]:
                 alias, action = parts[2], parts[3]
                 if action == "start":
