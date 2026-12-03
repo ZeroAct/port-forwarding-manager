@@ -13,6 +13,7 @@ Only listeners that would keep `ssh -L` from binding localhost count: those on
 from __future__ import annotations
 
 import csv
+import errno
 import io
 import ipaddress
 import os
@@ -60,22 +61,51 @@ def platform_key() -> str:
 # helpers
 # --------------------------------------------------------------------------
 
+MAX_QUERY_PORTS = 4096  # per /api/ports request; one rule allows 1000
+
+# bind errors that mean "this host has no usable IPv6 loopback", not "port busy"
+_NO_V6 = {getattr(errno, n) for n in ("EAFNOSUPPORT", "EADDRNOTAVAIL", "EPROTONOSUPPORT", "EPFNOSUPPORT")
+          if hasattr(errno, n)} | {10043, 10046, 10047, 10049}  # Winsock WSAE* equivalents
+
+
+def _bind_fails(family: int, host: str, port: int) -> bool | None:
+    """True if binding host:port fails, False if it works, None if the address
+    family is not available here (IPv6 disabled)."""
+    try:
+        s = socket.socket(family, socket.SOCK_STREAM)
+    except OSError:
+        return None
+    try:
+        if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
+            try:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            except OSError:
+                pass
+        if platform_key() == "linux":
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((host, port))
+        return False
+    except OSError as e:
+        if family == socket.AF_INET6 and (e.errno in _NO_V6 or getattr(e, "winerror", None) in _NO_V6):
+            return None
+        return True
+    finally:
+        s.close()
+
+
 def port_in_use(port: int) -> bool:
-    """Bind probe on 127.0.0.1, the address ssh -L listens on.
+    """Bind probe on 127.0.0.1 and ::1, the addresses ssh -L listens on for a
+    localhost forward. Busy if either bind fails; an unavailable IPv6 stack is
+    ignored. The v6 probe is IPV6_V6ONLY so it never touches IPv4.
 
     On Linux SO_REUSEADDR is set like ssh does, so TIME_WAIT leftovers (e.g. right
     after killing a server) do not count as busy; a live listener still does.
     Not on Windows, where SO_REUSEADDR would let the bind steal the port."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        if platform_key() == "linux":
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(("127.0.0.1", port))
-        return False
-    except OSError:
+    if _bind_fails(socket.AF_INET, "127.0.0.1", port):
         return True
-    finally:
-        s.close()
+    if not socket.has_ipv6:
+        return False
+    return bool(_bind_fails(socket.AF_INET6, "::1", port))
 
 
 _LOOPBACK = {ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("::1")}
@@ -95,8 +125,9 @@ def blocks_localhost(addr: str) -> bool:
     return ip.is_unspecified or ip in _LOOPBACK
 
 
-def parse_ports(spec: str, limit: int = 65535) -> set[int]:
-    """'8080,9000-9010' -> {8080, 9000, ..., 9010}. Raises ValueError."""
+def parse_ports(spec: str, limit: int = MAX_QUERY_PORTS) -> set[int]:
+    """'8080,9000-9010' -> {8080, 9000, ..., 9010}. Raises ValueError, also when
+    the spec covers more than `limit` ports (each one may cost a bind probe)."""
     out: set[int] = set()
     for tok in (spec or "").split(","):
         tok = tok.strip()
@@ -109,6 +140,8 @@ def parse_ports(spec: str, limit: int = 65535) -> set[int]:
         b = int(m.group(2)) if m.group(2) else a
         if not (1 <= a <= b <= 65535):
             raise ValueError(f"잘못된 포트 구간: '{tok}'")
+        if b - a + 1 > limit:
+            raise ValueError(f"포트가 너무 많습니다 (최대 {limit}개)")
         out.update(range(a, b + 1))
         if len(out) > limit:
             raise ValueError(f"포트가 너무 많습니다 (최대 {limit}개)")
@@ -576,7 +609,18 @@ def _alive(pid: int) -> bool:
         return True
 
 
+def _holds(port: int, pid: int) -> bool:
+    """Fresh answer to "does `pid` still listen on `port`?". Raises KillError
+    (code lookup) when the OS cannot be asked: never guess yes or no then."""
+    if not _alive(pid):
+        return False
+    return _owner(port, pid) is not None
+
+
 def _released(port: int, pid: int, timeout: float) -> bool:
+    """Wait up to `timeout` for `pid` to exit or let go of `port`. True only when
+    that was seen; False otherwise, including when lookups failed meanwhile.
+    False never licenses a force kill by itself: kill() re-checks with _holds()."""
     deadline = time.monotonic() + timeout
     while True:
         time.sleep(0.1)
@@ -586,7 +630,7 @@ def _released(port: int, pid: int, timeout: float) -> bool:
             if _owner(port, pid) is None:
                 return True
         except KillError:
-            pass
+            pass  # transient; the caller's _holds() decides, and raises if it persists
         if time.monotonic() >= deadline:
             return False
 
@@ -622,7 +666,11 @@ def kill(port, pid, force: bool = False, protected: dict[int, str] | None = None
     """Stop the process `pid` only if it still listens on `port`.
 
     Graceful first (SIGTERM / taskkill), forced (SIGKILL / taskkill /F) only if it
-    is still there after `grace` seconds, or right away with force=True."""
+    is still there after `grace` seconds, or right away with force=True.
+
+    Right before the force signal, ownership of the port is looked up again: if
+    the lookup fails, KillError("lookup") is raised and nothing is forced; if the
+    pid no longer holds the port (or has exited) the port counts as released."""
     port = _int_arg(port, "포트", 1, 65535)
     pid = _int_arg(pid, "PID", 1, 2 ** 31 - 1)
     if pid == os.getpid():
@@ -635,12 +683,15 @@ def kill(port, pid, force: bool = False, protected: dict[int, str] | None = None
     if owner is None:
         raise KillError(f"포트 {port}에서 PID {pid} 프로세스를 찾을 수 없습니다. 새로 고친 뒤 다시 시도하세요.", "stale")
     label = f"{owner['name']} (PID {pid})" if owner["name"] else f"PID {pid}"
-    forced = bool(force)
+    forced = False
     try:
         done = asked = False
-        if not forced and _signal(pid, False, label):
+        if not force and _signal(pid, False, label):
             asked = True
             done = _released(port, pid, grace)
+        if not done:
+            # the only gate to a force kill: a successful, fresh ownership check
+            done = not _holds(port, pid)
         if not done:
             forced = True
             try:
@@ -649,7 +700,7 @@ def kill(port, pid, force: bool = False, protected: dict[int, str] | None = None
                 if not (asked and e.code == "gone"):
                     raise
                 done = True  # it exited on its own just as the grace period ran out
-            if not done and not _released(port, pid, FORCE_WAIT):
+            if not done and not _released(port, pid, FORCE_WAIT) and _holds(port, pid):
                 raise KillError(f"종료 신호를 보냈지만 아직 포트 {port}에서 수신 중입니다: {label}", "alive")
     finally:
         invalidate()

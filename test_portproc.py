@@ -123,9 +123,64 @@ class Helpers(unittest.TestCase):
         self.assertEqual(portproc.parse_ports("8080, 9000-9002,"), {8080, 9000, 9001, 9002})
         self.assertEqual(portproc.parse_ports(""), set())
         self.assertEqual(len(portproc.parse_ports("1-2000")), 2000)  # merged rules may exceed 1000
+        self.assertEqual(len(portproc.parse_ports("20000-20999")), 1000)
+        self.assertEqual(len(portproc.parse_ports(f"1-{portproc.MAX_QUERY_PORTS}")), portproc.MAX_QUERY_PORTS)
         for bad in ("abc", "0", "70000", "9-8", "1-65536", "8080;rm"):
             with self.assertRaises(ValueError, msg=bad):
                 portproc.parse_ports(bad)
+        # the whole range (or many smaller ranges adding up) is refused, not probed
+        for big in ("1-65535", f"1-{portproc.MAX_QUERY_PORTS + 1}", "1-3000,10000-12000"):
+            with self.assertRaisesRegex(ValueError, "너무 많습니다", msg=big):
+                portproc.parse_ports(big)
+
+    def test_port_in_use_checks_v4_and_v6_loopback(self):
+        def probe(results):
+            calls = []
+
+            def fails(family, host, port):
+                calls.append(host)
+                return results[host]
+            with mock.patch.object(portproc, "_bind_fails", side_effect=fails), \
+                    mock.patch.object(portproc.socket, "has_ipv6", True):
+                return portproc.port_in_use(8080), calls
+        self.assertEqual(probe({"127.0.0.1": False, "::1": False}), (False, ["127.0.0.1", "::1"]))
+        self.assertEqual(probe({"127.0.0.1": False, "::1": True}), (True, ["127.0.0.1", "::1"]))
+        self.assertEqual(probe({"127.0.0.1": True, "::1": False}), (True, ["127.0.0.1"]))
+        self.assertEqual(probe({"127.0.0.1": False, "::1": None}), (False, ["127.0.0.1", "::1"]))  # no IPv6
+
+    def fake_socket(self, bind_error=None, create_error=None):
+        sock = mock.Mock()
+        if bind_error:
+            sock.bind.side_effect = bind_error
+        factory = mock.Mock(side_effect=create_error, return_value=sock)
+        return factory, sock
+
+    def test_bind_probe_socket_options(self):
+        for plat, reuse in [("linux", True), ("win32", False), ("darwin", False)]:
+            factory, sock = self.fake_socket()
+            with mock.patch.object(portproc.socket, "socket", factory), \
+                    mock.patch.object(portproc, "platform_key", return_value=plat):
+                self.assertFalse(portproc._bind_fails(socket.AF_INET6, "::1", 8080))
+            opts = [c[0][:2] for c in sock.setsockopt.call_args_list]
+            self.assertIn((socket.IPPROTO_IPV6, socket.IPV6_V6ONLY), opts, plat)
+            self.assertEqual((socket.SOL_SOCKET, socket.SO_REUSEADDR) in opts, reuse, plat)
+            sock.bind.assert_called_once_with(("::1", 8080))
+            sock.close.assert_called_once()
+
+    def test_bind_probe_ipv6_unavailable_is_ignored(self):
+        import errno
+        cases = [(None, OSError(errno.EAFNOSUPPORT, "no v6")),
+                 (OSError(errno.EADDRNOTAVAIL, "no ::1"), None),
+                 (OSError(errno.EAFNOSUPPORT, "no v6"), None)]
+        for bind_error, create_error in cases:
+            factory, _ = self.fake_socket(bind_error, create_error)
+            with mock.patch.object(portproc.socket, "socket", factory):
+                self.assertIsNone(portproc._bind_fails(socket.AF_INET6, "::1", 8080))
+        # a busy v6 port, and any v4 failure, still count as in use
+        for family, host in [(socket.AF_INET6, "::1"), (socket.AF_INET, "127.0.0.1")]:
+            factory, _ = self.fake_socket(OSError(errno.EADDRINUSE, "busy"))
+            with mock.patch.object(portproc.socket, "socket", factory):
+                self.assertTrue(portproc._bind_fails(family, host, 8080))
 
     def test_describe_groups_ports(self):
         owners = [owner(9000, 7), owner(9001, 7), owner(9002, 7), owner(8080, None, None),
@@ -274,6 +329,40 @@ class Windows(unittest.TestCase):
         self.assertEqual(out[445][0]["name"], "System")
 
 
+class IPv6Rows(unittest.TestCase):
+    """::1 / [::1] / [::] listeners are kept by every parser; connections are not listeners."""
+
+    def test_proc_net_tcp6(self):
+        text = PROC_TCP6.splitlines()[0] + """
+   0: 00000000000000000000000001000000:1771 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 9001 1 0000000000000000 100 0 0 10 0
+   1: 00000000000000000000000000000000:1772 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 9002 1 0000000000000000 100 0 0 10 0
+   2: 00000000000000000000000001000000:1773 00000000000000000000000001000000:C350 01 00000000:00000000 00:00000000 00000000  1000        0 9003 1 0000000000000000 20 4 30 10 -1
+"""
+        rows = portproc.parse_proc_net_tcp(text, None, "little")
+        self.assertEqual([(p, a) for p, a, _, _ in rows], [(6001, "::1"), (6002, "::")])
+
+    def test_ss(self):
+        text = ("LISTEN 0 128 [::1]:6001 [::]:* users:((\"node\",pid=11,fd=3))\n"
+                "LISTEN 0 128 [::]:6002 [::]:* users:((\"node\",pid=12,fd=3))\n"
+                "ESTAB  0 0   [::1]:6003 [::1]:50000 users:((\"node\",pid=13,fd=3))\n")
+        out = portproc.parse_ss(text, None)
+        self.assertEqual([(e["port"], e["pid"], e["addr"]) for e in out], [(6001, 11, "::1"), (6002, 12, "::")])
+
+    def test_lsof(self):
+        text = "p11\ncnode\nf3\nn[::1]:6001\np12\ncnode\nf3\nn[::]:6002\np13\ncnode\nf3\nn[::1]:6003->[::1]:50000\n"
+        out = portproc.parse_lsof(text, None)
+        self.assertEqual([(e["port"], e["pid"], e["addr"]) for e in out], [(6001, 11, "::1"), (6002, 12, "::")])
+
+    def test_netstat(self):
+        text = ("  TCP    [::1]:6001             [::]:0                 LISTENING       11\n"
+                "  TCP    [::]:6002              [::]:0                 LISTENING       12\n"
+                "  TCP    [::1]:6003             [::1]:50000            ESTABLISHED     13\n"
+                "  TCP    [::1]:50000            [::1]:6003             ESTABLISHED     14\n"
+                "  TCP    127.0.0.1:6004         127.0.0.1:6005         TIME_WAIT       0\n")
+        out = portproc.parse_netstat(text, None)
+        self.assertEqual([(e["port"], e["pid"], e["addr"]) for e in out], [(6001, 11, "::1"), (6002, 12, "::")])
+
+
 class Lookup(unittest.TestCase):
     def test_empty_request_runs_nothing(self):
         with mock.patch.dict(portproc.BACKENDS, {portproc.platform_key(): mock.Mock()}) as b:
@@ -386,6 +475,93 @@ class Kill(unittest.TestCase):
             self.posix(dies_on=())
         self.assertEqual(cm.exception.code, "alive")
 
+    def lookup_fails_after_first(self, platform, run=None):
+        """The first (pre-kill) lookup works, every later one fails."""
+        calls = {"n": 0}
+
+        def find(ports, fresh=False):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise portproc.PortProcError("ss 응답 없음 (5초)")
+            return {8080: [owner(8080, 1234)]}
+        patches = [mock.patch.object(portproc, "platform_key", return_value=platform),
+                   mock.patch.object(portproc, "_alive", return_value=True),
+                   mock.patch.object(portproc.os, "kill"),
+                   mock.patch.object(portproc, "find", side_effect=find)]
+        if run:
+            patches.append(mock.patch.object(portproc, "_run", side_effect=run))
+        mocks = [p.start() for p in patches]
+        self.addCleanup(lambda: [p.stop() for p in patches])
+        with self.assertRaises(portproc.KillError) as cm:
+            portproc.kill(8080, 1234, grace=0.3)
+        self.assertEqual(cm.exception.code, "lookup")
+        self.assertGreater(calls["n"], 2)  # it did keep trying during the grace period
+        return mocks[2]
+
+    def test_lookup_failure_never_forces_posix(self):
+        k = self.lookup_fails_after_first("linux")
+        self.assertEqual([c[0][1] for c in k.call_args_list], [signal.SIGTERM])  # no SIGKILL
+
+    def test_lookup_failure_never_forces_windows(self):
+        cmds = []
+
+        def run(cmd, timeout=None):
+            cmds.append(cmd[1:])
+            return done("", 0)  # graceful taskkill accepted, process keeps running
+        self.lookup_fails_after_first("win32", run)
+        self.assertEqual(cmds, [["/PID", "1234"]])  # no taskkill /F
+
+    def test_force_flag_still_rechecks_owner(self):
+        calls = {"n": 0}
+
+        def find(ports, fresh=False):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise portproc.PortProcError("lsof 실패")
+            return {8080: [owner(8080, 1234)]}
+        with mock.patch.object(portproc, "platform_key", return_value="linux"), \
+                mock.patch.object(portproc, "_alive", return_value=True), \
+                mock.patch.object(portproc.os, "kill") as k, \
+                mock.patch.object(portproc, "find", side_effect=find):
+            with self.assertRaises(portproc.KillError) as cm:
+                portproc.kill(8080, 1234, force=True)
+        self.assertEqual(cm.exception.code, "lookup")
+        k.assert_not_called()
+
+    def test_grace_timeout_with_confirmed_owner_escalates(self):
+        """Lookups failing during the grace period do not block escalation once a
+        fresh check confirms the pid still holds the port."""
+        state = {"dead": False}
+
+        def os_kill(pid, sig):
+            if sig == signal.SIGKILL:
+                state["dead"] = True
+        with mock.patch.object(portproc, "platform_key", return_value="linux"), \
+                mock.patch.object(portproc, "_alive", side_effect=lambda pid: not state["dead"]), \
+                mock.patch.object(portproc, "_released", side_effect=[False, True]), \
+                mock.patch.object(portproc.os, "kill", side_effect=os_kill) as k, \
+                mock.patch.object(portproc, "find", side_effect=lambda ports, fresh=False:
+                                  {} if state["dead"] else {8080: [owner(8080, 1234)]}):
+            res = portproc.kill(8080, 1234)
+        self.assertEqual([c[0][1] for c in k.call_args_list], [signal.SIGTERM, signal.SIGKILL])
+        self.assertTrue(res["forced"])
+
+    def test_released_before_force_is_success(self):
+        """Grace ran out, but by the pre-force check the pid has let go of the port."""
+        seen = {"n": 0}
+
+        def find(ports, fresh=False):
+            seen["n"] += 1
+            return {8080: [owner(8080, 1234)]} if seen["n"] == 1 else {8080: [owner(8080, 999)]}
+        with mock.patch.object(portproc, "platform_key", return_value="linux"), \
+                mock.patch.object(portproc, "_alive", return_value=True), \
+                mock.patch.object(portproc, "_released", return_value=False), \
+                mock.patch.object(portproc.os, "kill") as k, \
+                mock.patch.object(portproc, "find", side_effect=find):
+            res = portproc.kill(8080, 1234)
+        self.assertEqual([c[0][1] for c in k.call_args_list], [signal.SIGTERM])
+        self.assertEqual((res["ok"], res["forced"], res["stillBusy"]), (True, False, True))
+
     def test_permission_denied_and_gone(self):
         for exc, code in [(PermissionError(), "denied"), (ProcessLookupError(), "gone")]:
             with self.assertRaises(portproc.KillError) as cm:
@@ -438,8 +614,15 @@ class Kill(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 CHILD = """
-import socket, sys, time
-s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen()
+import signal, socket, sys, time
+family, host, ignore_term = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+if ignore_term:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+try:
+    s = socket.socket(socket.AF_INET6 if family == "6" else socket.AF_INET)
+    s.bind((host, 0)); s.listen()
+except OSError:
+    print("nobind", flush=True); sys.exit(0)
 print(s.getsockname()[1], flush=True)
 time.sleep(60)
 """
@@ -447,16 +630,22 @@ time.sleep(60)
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
 class LiveLinux(unittest.TestCase):
-    def test_find_and_kill_child_listener(self):
+    def spawn(self, family="4", host="127.0.0.1", ignore_term=False):
+        """A listener in a child process of this test; always reaped on cleanup."""
         try:
-            child = subprocess.Popen([sys.executable, "-c", CHILD], stdout=subprocess.PIPE, text=True)
+            child = subprocess.Popen([sys.executable, "-c", CHILD, family, host, "1" if ignore_term else "0"],
+                                     stdout=subprocess.PIPE, text=True)
         except OSError as e:
             self.skipTest(f"cannot spawn: {e}")
         self.addCleanup(lambda: (child.poll() is None and child.kill(), child.wait(), child.stdout.close()))
         line = child.stdout.readline().strip()
         if not line.isdigit():
-            self.skipTest("child could not listen")
-        port = int(line)
+            self.skipTest(f"child could not listen on {host}")
+        return child, int(line)
+
+    def test_find_and_kill_child_listener(self):
+        child, port = self.spawn()
+        self.assertTrue(portproc._bind_fails(socket.AF_INET, "127.0.0.1", port))
         self.assertTrue(portproc.port_in_use(port))
         occ, _ = portproc.occupancy([port], fresh=True)
         self.assertEqual([e["pid"] for e in occ[port]], [child.pid])
@@ -465,6 +654,31 @@ class LiveLinux(unittest.TestCase):
         self.assertEqual((res["ok"], res["forced"]), (True, False))
         self.assertEqual(child.wait(5), -signal.SIGTERM)
         self.assertEqual(portproc.occupancy([port], fresh=True), ({}, None))
+
+    def test_ipv6_loopback_listener_counts_as_busy(self):
+        child, port = self.spawn("6", "::1")
+        self.assertFalse(portproc._bind_fails(socket.AF_INET, "127.0.0.1", port))  # v4 side is free
+        self.assertTrue(portproc.port_in_use(port))  # but ssh -L would still collide on ::1
+        occ, _ = portproc.occupancy([port], fresh=True)
+        self.assertEqual([(e["pid"], e["addr"]) for e in occ[port]], [(child.pid, "::1")])
+        res = portproc.kill(port, child.pid)
+        self.assertEqual((res["ok"], res["forced"]), (True, False))
+        self.assertEqual(child.wait(5), -signal.SIGTERM)
+        self.assertFalse(portproc.port_in_use(port))
+
+    def test_sigterm_ignored_is_force_killed(self):
+        child, port = self.spawn(ignore_term=True)
+        res = portproc.kill(port, child.pid, grace=0.5)
+        self.assertEqual((res["ok"], res["forced"], res["stillBusy"]), (True, True, False))
+        self.assertEqual(child.wait(5), -signal.SIGKILL)
+        self.assertFalse(portproc.port_in_use(port))
+
+    def test_free_port_is_not_in_use(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        self.assertFalse(portproc.port_in_use(port))
 
     def test_own_listener_is_found_but_not_killable(self):
         s = socket.socket()
@@ -530,6 +744,20 @@ class PfmApi(unittest.TestCase):
         self.assertEqual((me["pid"], me.get("self")), (os.getpid(), True))
         self.assertEqual(self.call("GET", "/api/ports?ports=nope")[0], 400)
         self.assertEqual(self.call("GET", "/api/ports?ports=")[1], {"ports": {}, "note": None})
+
+    def test_ports_view_size_cap(self):
+        st, res = self.call("GET", "/api/ports?ports=1-65535")
+        self.assertEqual(st, 400)
+        self.assertIn("너무 많습니다", res["error"])
+        st, res = self.call("GET", "/api/ports?ports=20000-20999")  # a full-size rule
+        self.assertEqual(st, 200)
+        self.assertIsInstance(res["ports"], dict)
+
+    def test_kill_lookup_failure_is_503(self):
+        with mock.patch.object(portproc, "find", side_effect=portproc.PortProcError("ss 응답 없음")):
+            st, res = self.call("POST", "/api/ports/kill", {"port": 8080, "pid": 999999})
+        self.assertEqual((st, res["code"]), (503, "lookup"))
+        self.assertIn("확인할 수 없습니다", res["error"])
 
     def test_kill_validation(self):
         st, res = self.call("POST", "/api/ports/kill", {"port": 8080})

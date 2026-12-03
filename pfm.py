@@ -788,7 +788,7 @@ def make_handler(app: App):
                     return self._send(200, app.kill_port(body))
                 except portproc.KillError as e:
                     status = {"invalid": 400, "self": 403, "protected": 403, "denied": 403,
-                              "gone": 410, "stale": 409, "alive": 409}.get(e.code, 500)
+                              "gone": 410, "stale": 409, "alive": 409, "lookup": 503}.get(e.code, 500)
                     return self._send(status, {"error": str(e), "code": e.code})
             if len(parts) == 4 and parts[:2] == ["api", "tunnels"]:
                 alias, action = parts[2], parts[3]
