@@ -127,6 +127,19 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 .hosttitle h1 { margin: 0; font-family: "Segoe UI Variable Display", "Segoe UI Variable", var(--sans); font-size: 22px; font-weight: 600; letter-spacing: -0.03em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; max-width: min(18rem, 46vw); }
 button.host-key { border-color: transparent; background: transparent; color: var(--muted); font-weight: 500; padding: 4px 8px; }
 button.host-key:hover:not(:disabled) { background: var(--hover); color: var(--text); border-color: transparent; }
+button.host-key[aria-pressed="true"] { background: var(--hover); color: var(--text); }
+button.host-key.live::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+#view-shell:not([hidden]) { display: flex; flex-direction: column; height: max(480px, calc(100vh - 128px)); }
+.panel.shell-panel { height: 100%; display: flex; flex-direction: column; min-height: 0; padding: 0; overflow: hidden; margin-bottom: 0; }
+.shell-bar { display: flex; align-items: center; gap: 8px; padding: 8px 10px 8px 14px; color: var(--muted);
+  border-bottom: 1px solid var(--line); font-size: 13px; }
+.shell-bar .grow { flex: 1; }
+.shell-bar button { color: var(--muted); border-color: transparent; background: transparent; }
+.shell-bar button:hover { color: var(--text); background: var(--hover); }
+.shell-bar button.stop { color: var(--err); }
+.shell-bar button.stop:hover { color: var(--err); background: color-mix(in srgb, var(--err) 12%, transparent); }
+.term-host { flex: 1; min-height: 0; background: #0f1011; }
+.term-host .xterm { height: 100%; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px 14px;
   margin-bottom: 12px; }
 select, input[type=text] { font: inherit; font-size: 13px; color: var(--text); background: var(--input);
@@ -510,6 +523,7 @@ table.csv td.n { color: var(--faint); text-align: right; background: var(--bg); 
     <symbol id="i-home" viewBox="0 0 24 24"><path d="m4 11.2 8-6.7 8 6.7"/><path d="M7 10.4V19.5h10V10.4"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v5M12 16.5h.01"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="6" y="11" width="12" height="8" rx="2"/><path d="M8.5 11V8.2a3.5 3.5 0 0 1 7 0V11"/></symbol>
+    <symbol id="i-term" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9.5 10.5 12 8 14.5M12.5 15H16"/></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 8h16M4 16h16"/><circle cx="9" cy="8" r="2.25"/><circle cx="15" cy="16" r="2.25"/></symbol>
     <symbol id="i-retry" viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3"/><path d="M4.5 4.5V8.5H8.5"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5.5 12.5 4.5 4.5 8.5-9.5"/></symbol>
@@ -537,7 +551,8 @@ table.csv td.n { color: var(--faint); text-align: right; background: var(--bg); 
       <svg class="i"><use href="#i-menu"/></svg></button>
     <div class="hosttitle">
       <div class="hostid"><h1 id="hostName"></h1><span class="hostinfo" id="hostinfo"></span></div>
-      <button class="host-key" id="keyBtn" title="이 호스트에 SSH 키를 등록합니다. 비밀번호 없이 접속할 수 있게 됩니다."><svg class="i"><use href="#i-lock"/></svg>키 등록</button>
+      <button type="button" class="host-key" id="keyBtn" title="이 호스트에 SSH 키를 등록합니다. 비밀번호 없이 접속할 수 있게 됩니다."><svg class="i"><use href="#i-lock"/></svg>키 등록</button>
+      <button type="button" class="host-key" id="shellBtn" aria-pressed="false" title="이 호스트의 SSH 셸을 엽니다"><svg class="i"><use href="#i-term"/></svg>셸</button>
     </div>
     <div class="seg" role="tablist" aria-label="이 호스트의 화면">
       <button role="tab" data-tab="ports" aria-selected="true">포트</button>
@@ -641,6 +656,18 @@ table.csv td.n { color: var(--faint); text-align: right; background: var(--bg); 
       </div>
       <div class="fb-status" id="fbStatus"></div>
       <div class="drop-ov" id="dropOv"><div><svg class="i"><use href="#i-upload"/></svg><div id="dropText"></div></div></div>
+    </div>
+  </section>
+  <section id="view-shell" hidden>
+    <div class="panel shell-panel">
+      <div class="shell-bar">
+        <svg class="i"><use href="#i-term"/></svg>
+        <span id="shellHost"></span>
+        <span class="grow"></span>
+        <button type="button" class="stop" id="shellStop" title="이 SSH 세션을 종료합니다">세션 종료</button>
+        <button type="button" id="shellClose" title="화면만 닫습니다. SSH 세션은 유지됩니다">닫기</button>
+      </div>
+      <div class="term-host" id="term"></div>
     </div>
   </section>
 </main>
@@ -787,6 +814,9 @@ function selectHost(alias, opts = {}) {
   $("bulkBox").classList.remove("open");
   renderHostInfo(); renderStatus(); renderRules(); loadLog();
   FB.hostChanged();
+  const shellOpen = !$("view-shell").hidden;
+  const stopped = window.Shell ? Shell.stop() : Promise.resolve();
+  stopped.then(() => { if (shellOpen) Shell.attach(alias); });
 }
 const openSide = () => { $("side").classList.add("open"); setTimeout(() => $("hostList").querySelector(".host-item.sel, .host-item")?.focus(), 50); };
 const closeSide = () => $("side").classList.remove("open");
@@ -815,6 +845,7 @@ $("hostFilter").addEventListener("keydown", (e) => {
   else if (e.key === "Escape") { e.target.value = ""; renderHosts(); e.target.blur(); closeSide(); }
 });
 document.addEventListener("keydown", (e) => {
+  if (!$("view-shell").hidden) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && $("cfgBg").hidden) {
     e.preventDefault();
     if (matchMedia("(max-width: 860px)").matches) $("side").classList.add("open");
@@ -826,9 +857,170 @@ function setTab(tab, push = true) {
   document.querySelectorAll(".seg [data-tab]").forEach(b => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
   $("view-ports").hidden = tab !== "ports";
   $("view-files").hidden = tab !== "files";
+  hideShell();
   if (push) history.replaceState(null, "", tab === "files" ? "#files" : "#");
   if (tab === "files") FB.show();
 }
+function hideShell() {
+  $("view-shell").hidden = true;
+  $("shellBtn").setAttribute("aria-pressed", "false");
+  if (window.Shell) Shell.mark();
+}
+function openShell() {
+  if (!S.alias) return;
+  $("view-ports").hidden = true;
+  $("view-files").hidden = true;
+  $("view-shell").hidden = false;
+  document.querySelectorAll(".seg [data-tab]").forEach(b => b.setAttribute("aria-selected", "false"));
+  $("shellBtn").setAttribute("aria-pressed", "true");
+  Shell.attach(S.alias);
+}
+$("shellBtn").onclick = openShell;
+$("shellClose").onclick = () => setTab(S.tab, false);
+$("shellStop").onclick = () => Shell.stop({ note: true });
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = src;
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error(src));
+    document.head.appendChild(s);
+  });
+}
+const Shell = {
+  term: null, fit: null, ws: null, alias: "", live: false, ended: false,
+  async libs() {
+    if (!document.getElementById("xterm-css")) {
+      const link = document.createElement("link");
+      link.id = "xterm-css";
+      link.rel = "stylesheet";
+      link.href = "/vendor/xterm.css";
+      document.head.appendChild(link);
+    }
+    if (!window.Terminal) await loadScript("/vendor/xterm.js");
+    if (!window.FitAddon) await loadScript("/vendor/xterm-addon-fit.js");
+  },
+  async ensure() {
+    if (this.term) return;
+    await this.libs();
+    this.term = new Terminal({
+      cursorBlink: true,
+      fontFamily: '"Cascadia Mono", "Cascadia Code", Consolas, monospace',
+      fontSize: 13,
+      theme: {
+        background: "#0f1011",
+        foreground: "#f4f5f8",
+        cursor: "#5E6AD2",
+        selectionBackground: "#5E6AD255",
+      },
+    });
+    this.fit = new FitAddon.FitAddon();
+    this.term.loadAddon(this.fit);
+    this.term.open($("term"));
+    this.term.onData((data) => {
+      if (this.ws && this.ws.readyState === 1) this.ws.send(new TextEncoder().encode(data));
+    });
+    this.term.onResize(({ cols, rows }) => {
+      if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify({ t: "resize", cols, rows }));
+    });
+    window.addEventListener("resize", () => { if (!$("view-shell").hidden) this.layout(); });
+  },
+  layout() {
+    if (!this.fit || $("view-shell").hidden) return;
+    this.fit.fit();
+  },
+  sendSize() {
+    const d = this.fit && this.fit.proposeDimensions();
+    if (!d || !this.ws || this.ws.readyState !== 1) return false;
+    this.ws.send(JSON.stringify({ t: "resize", cols: d.cols, rows: d.rows }));
+    return true;
+  },
+  mark() {
+    const btn = $("shellBtn");
+    if (!btn) return;
+    const on = this.live && !this.ended && $("view-shell").hidden;
+    btn.classList.toggle("live", on);
+    btn.title = on ? "이 호스트의 SSH 셸이 실행 중입니다" : "이 호스트의 SSH 셸을 엽니다";
+  },
+  drop({ stop = false } = {}) {
+    const ws = this.ws;
+    this.ws = null;
+    if (!ws || ws.readyState > 1) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      ws.onopen = ws.onmessage = null;
+      ws.onclose = finish;
+      if (stop && ws.readyState === 1) {
+        try { ws.send(JSON.stringify({ t: "stop" })); } catch {}
+      }
+      try { ws.close(); } catch { finish(); }
+      setTimeout(finish, 500);
+    });
+  },
+  stop({ note = false } = {}) {
+    const was = this.live && !this.ended;
+    const closed = this.drop({ stop: was });
+    this.live = false;
+    this.ended = false;
+    this.alias = "";
+    if (note && was && this.term) this.term.write("\r\n\x1b[90m[세션 종료]\x1b[0m\r\n");
+    this.mark();
+    return closed;
+  },
+  async attach(alias) {
+    $("shellHost").textContent = alias;
+    try {
+      await this.ensure();
+    } catch (e) {
+      $("term").textContent = "터미널을 불러오지 못했습니다";
+      return;
+    }
+    if (this.alias === alias && this.ws && this.ws.readyState === 1 && !this.ended) {
+      this.layout();
+      this.term.focus();
+      this.mark();
+      return;
+    }
+    const switching = !!(this.alias && this.alias !== alias && this.live && !this.ended);
+    await this.drop({ stop: switching });
+    this.alias = alias;
+    this.ended = false;
+    this.live = true;
+    this.term.reset();
+    this.mark();
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(`${proto}://${location.host}/api/shell/${encodeURIComponent(alias)}`);
+    ws.binaryType = "arraybuffer";
+    this.ws = ws;
+    ws.onopen = () => {
+      let tries = 0;
+      const kick = () => {
+        this.layout();
+        if (this.sendSize() || tries++ > 8) { this.term.focus(); return; }
+        requestAnimationFrame(kick);
+      };
+      requestAnimationFrame(kick);
+    };
+    ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
+      if (typeof ev.data === "string") {
+        let msg = null;
+        try { msg = JSON.parse(ev.data); } catch { msg = null; }
+        if (msg && msg.t === "exit") {
+          this.ended = true;
+          this.live = false;
+          this.mark();
+          this.term.write(`\r\n\x1b[90m[종료 ${msg.code ?? ""}]\x1b[0m\r\n`);
+        } else if (msg && msg.t === "error") this.term.write(`\r\n\x1b[31m${msg.m}\x1b[0m\r\n`);
+        return;
+      }
+      this.term.write(new Uint8Array(ev.data));
+    };
+    ws.onclose = () => { if (this.ws === ws) { this.ws = null; this.mark(); } };
+  },
+};
+window.Shell = Shell;
 document.querySelectorAll(".seg [data-tab]").forEach(b => b.onclick = () => setTab(b.dataset.tab));
 
 // =====================================================================
@@ -1771,6 +1963,7 @@ $("fbList").addEventListener("keydown", (e) => {
   else if (k === "Backspace" || k === "ArrowLeft") { e.preventDefault(); FB.up(); }
 });
 document.addEventListener("keydown", (e) => {
+  if (!$("view-shell").hidden) return;
   if (S.tab !== "files" || $("modalBg").classList.contains("show") || !$("cfgBg").hidden) return;
   const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l") { e.preventDefault(); FB.editPath(); return; }

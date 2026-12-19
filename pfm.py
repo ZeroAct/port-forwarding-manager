@@ -1,6 +1,9 @@
 """Port Forwarding Manager — local web UI for managing ssh -L tunnels per host.
 
     python pfm.py [--port 8765] [--ssh-config ~/.ssh/config] [--no-browser]
+
+On Windows the same command keeps running after the console window closes.
+The notification-area icon opens the UI again or quits (and stops the tunnels).
 """
 from __future__ import annotations
 
@@ -25,11 +28,17 @@ from urllib.parse import parse_qs, unquote
 
 import core
 import fileapi
+import shell
 import sshkey
 from remotefs import REMOTE_CMD, AgentPool, RemoteError
 
 HERE = Path(__file__).resolve().parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_VENDOR = {
+    "xterm.js": "text/javascript; charset=utf-8",
+    "xterm.css": "text/css; charset=utf-8",
+    "xterm-addon-fit.js": "text/javascript; charset=utf-8",
+}
 
 
 # --------------------------------------------------------------------------
@@ -497,6 +506,14 @@ class App:
                 "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30",
                 "-o", "LogLevel=ERROR", alias, REMOTE_CMD]
 
+    def shell_command(self, alias: str) -> list[str]:
+        """Interactive ssh for this host, using the same binary and config as the tunnels."""
+        self._known_alias(alias)
+        return [self.mgr.ssh_bin, "-tt", "-F", str(self.ssh_config),
+                "-o", "ClearAllForwardings=yes",
+                "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+                "-o", "ConnectTimeout=20", alias]
+
     # ---- ssh key setup ----
     def _key_status_file(self, alias: str) -> Path:
         return self.mgr.run_dir / f"keyinstall-{hashlib.sha1(alias.encode()).hexdigest()[:12]}.json"
@@ -685,6 +702,17 @@ def make_handler(app: App):
                 return self._send(200, app.state())
             if len(parts) == 4 and parts[:2] == ["api", "fs"] and self._files("GET", parts[2], parts[3]):
                 return
+            if len(parts) == 2 and parts[0] == "vendor" and parts[1] in _VENDOR:
+                path = HERE / "vendor" / parts[1]
+                if not path.is_file():
+                    return self._send(404, {"error": "not found"})
+                return self._send(200, path.read_bytes(), _VENDOR[parts[1]])
+            if len(parts) == 3 and parts[:2] == ["api", "shell"]:
+                try:
+                    argv = app.shell_command(parts[2])
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
+                return shell.serve(self, parts[2], argv)
             if parts == ["api", "sshconfig"]:
                 try:
                     return self._send(200, app.read_ssh_config())
@@ -782,24 +810,64 @@ def main():
     ap.add_argument("--no-autostart", action="store_true", help="do not start saved tunnels on launch")
     args = ap.parse_args()
 
+    # Closing a console window kills the process attached to it, tunnels included.
+    # On Windows the server runs detached; this process only launches it.
+    background = os.environ.get("PFM_BACKGROUND") == "1"
+    if sys.platform == "win32" and not background:
+        import tray
+        code = tray.relaunch(Path(__file__).resolve())
+        if code is not None:
+            return code
+
     app = App(args)
     atexit.register(app.mgr.stop_all)
     atexit.register(app.files.close_all)
+    atexit.register(shell.close_all)
     server = None
     # Windows (WSL/Hyper-V) can silently hold ports -> WinError 10013/10048; try the next ones
     for port in range(args.port, args.port + 50):
         app.port = port
         try:
             server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
+            server.daemon_threads = True
             break
         except OSError as e:
             print(f"[pfm] 포트 {port} 사용 불가 ({e.strerror or e}), 다음 포트 시도")
     if server is None:
-        print(f"[pfm] {args.port}~{args.port + 49} 포트를 모두 쓸 수 없습니다. --port 로 다른 포트를 지정하세요.")
+        msg = (f"[pfm] {args.port}~{args.port + 49} 포트를 모두 쓸 수 없습니다. "
+               "--port 로 다른 포트를 지정하세요.")
+        if background:
+            import tray
+            tray.notify_parent({"kind": "FAIL", "reason": "ports", "message": msg})
+        else:
+            print(msg)
         return 1
     url = f"http://127.0.0.1:{app.port}/"
-    print(f"[pfm] {url}  (ssh: {app.mgr.ssh_bin}, config: {app.ssh_config})")
-    print("[pfm] Ctrl+C 로 종료하면 모든 터널도 함께 종료됩니다.")
+    icon = None
+    if sys.platform == "win32":
+        import tray
+        try:
+            icon = tray.Tray(url, on_open=lambda: webbrowser.open(url), on_quit=server.shutdown)
+            icon.start()
+        except Exception as e:
+            if background:
+                tray.notify_parent({"kind": "FAIL", "reason": "tray",
+                                    "message": f"트레이를 만들지 못했습니다: {e}"})
+                server.server_close()
+                return 1
+            print(f"[pfm] 트레이를 만들지 못했습니다: {e}")
+    if background:
+        import tray
+        tray.notify_parent({
+            "kind": "READY", "url": url,
+            "ssh": app.mgr.ssh_bin, "config": str(app.ssh_config),
+        })
+    else:
+        print(f"[pfm] {url}  (ssh: {app.mgr.ssh_bin}, config: {app.ssh_config})")
+        if icon:
+            print("[pfm] 이 창을 닫으면 앱과 터널이 함께 종료됩니다. 끝내려면 트레이 메뉴의 '종료'를 누르세요.")
+        else:
+            print("[pfm] Ctrl+C 로 종료하면 모든 터널도 함께 종료됩니다.")
     if not args.no_autostart:
         threading.Thread(target=app.autostart, daemon=True).start()
     if not args.no_browser:
@@ -809,6 +877,9 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if icon:
+            icon.stop()
+        shell.close_all()
         app.mgr.stop_all()
         server.server_close()
 
